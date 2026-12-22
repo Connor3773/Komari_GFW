@@ -21,6 +21,7 @@ const password = `Aa1-${randomBytes(24).toString("hex")}`;
 let child, browser, log = "", base, cookie = "";
 const listeners = [];
 let hook;
+let hookStatus = 200;
 const notifications = [];
 // Legacy titles are accepted only for the pre-upgrade portion of this harness.
 const pluginTitles = new Set(["GFW 测试通知", "GFW 疑似被墙", "GFW 解除被墙状态", "被墙检测测试通知", "服务器疑似被墙", "服务器被墙方向变化", "服务器解除被墙状态"]);
@@ -38,6 +39,11 @@ function verifyNotificationCopy() {
   }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// The plugin answers before a notification is delivered, so wait for it, then rule out extras.
+async function expectMessages(count, ms) {
+  await waitFor(() => pluginMessages().length >= count, `${count} notifications`, ms);
+  assert.equal(pluginMessages().length, count);
+}
 
 async function tcpServer(port = 0) {
   const server = net.createServer(socket => socket.end());
@@ -130,7 +136,7 @@ try {
   const monitored = agents[0];
   hook = http.createServer((req, res) => {
     let body = ""; req.on("data", chunk => { body += chunk; });
-    req.on("end", () => { notifications.push(body); res.writeHead(200); res.end("ok"); });
+    req.on("end", () => { if (hookStatus === 200) notifications.push(body); res.writeHead(hookStatus); res.end("ok"); });
   });
   hook.listen(0, "127.0.0.1"); await once(hook, "listening");
   await rpc("admin:setNotificationChannelConfiguration", { id: "webhook", data: { url: `http://127.0.0.1:${hook.address().port}`, method: "POST", content_type: "application/json", body: '{"message":"{{message}}","title":"{{title}}"}' } });
@@ -177,7 +183,7 @@ try {
   for (const i of [0, 1, 2, 5]) ports[i].listener = await tcpServer(ports[i].port);
   overview = await cycle(); assert.equal(overview.rows[0].alarm, false);
   assert.equal(overview.events[0].type, "recovered");
-  assert.equal(pluginMessages().length, 3);
+  await expectMessages(3);
   assert.ok(!notifications.join("").includes("203.0.113.25"));
   assert.ok(notifications.join("").includes("203.0.*.*"));
   if (!process.env.KOMARI_TEST_UPGRADE_FROM) verifyNotificationCopy();
@@ -219,16 +225,51 @@ try {
     const recoveredAlarm = await cycle();
     assert.equal(recoveredAlarm.rows[0].alarm, false);
     assert.equal(recoveredAlarm.events[0].direction, "both");
-    assert.equal(pluginMessages().length, 5);
+    await expectMessages(5);
     console.log("PASS: upgrade repairs deleted selection, preserves task IDs and migrates an active legacy strict alarm as both without replay");
     await plugin("settings", { config: repaired.config, revision: repaired.revision });
     for (const i of [0, 1, 2, 5]) await new Promise(r => ports[i].listener.close(r));
     overview = await cycle(); assert.equal(overview.rows[0].alarm, true);
     for (const i of [0, 1, 2, 5]) ports[i].listener = await tcpServer(ports[i].port);
     overview = await cycle(); assert.equal(overview.rows[0].alarm, false);
-    assert.equal(pluginMessages().length, 7);
+    await expectMessages(7);
     verifyNotificationCopy();
     console.log("PASS: post-upgrade alerts use the new titles and corrected direction evidence");
+  }
+  {
+    // A dead channel, a configuration change and a reload together must not lose an alarm.
+    const delivered = pluginMessages().length;
+    hookStatus = 500;
+    for (const i of [0, 1, 2, 5]) await new Promise(r => ports[i].listener.close(r));
+    overview = await cycle(); assert.equal(overview.rows[0].alarm, true);
+    await waitFor(async () => /发送失败/.test((await plugin("overview")).events[0].lastError), "First delivery attempt failed");
+    const extra = await rpc("admin:addClient", { name: "Test without address" });
+    settings = await plugin("settings");
+    const withExtra = target => ({ ...settings.config, clients: [...new Set([...settings.config.clients, extra.uuid])], reverse: { ...settings.config.reverse, [extra.uuid]: target } });
+    await assert.rejects(plugin("settings", { config: withExtra({ enabled: true, port: 443, host: "" }), revision: settings.revision }), /「Test without address」：正向检测需要服务器 IP/);
+    await rpc("admin:editClient", { uuid: extra.uuid, ipv4: "203.0.113.26" });
+    settings = await plugin("settings", { config: withExtra({ enabled: true, port: 443, host: "" }), revision: settings.revision });
+    assert.equal(settings.lastError, "");
+    let state = await plugin("overview");
+    assert.equal(state.events[0].delivery, "pending");
+    assert.equal(state.rows.find(r => r.uuid === monitored.uuid).failureStreak, 1, "Adding a server keeps the confirmation of the others");
+    await rpc("admin:editClient", { uuid: extra.uuid, ipv4: "" });
+    state = await plugin("refresh", {});
+    assert.equal(state.lastError, "", "A server without an address must not stop the others");
+    assert.match(state.warnings.join(), /「Test without address」没有可用的登记 IP/);
+    await rpc("admin:setPluginEnabled", { short: "komari-gfw", enabled: false });
+    await rpc("admin:setPluginEnabled", { short: "komari-gfw", enabled: true, approved: true });
+    hookStatus = 200;
+    await expectMessages(delivered + 1, 50000);
+    assert.match(pluginMessages().at(-1), /服务器疑似被墙/);
+    assert.match(pluginMessages().at(-1), /（北京时间）/);
+    settings = await plugin("settings");
+    settings = await plugin("settings", { config: { ...settings.config, clients: settings.config.clients.filter(id => id !== extra.uuid) }, revision: settings.revision });
+    await rpc("admin:removeClient", { uuid: extra.uuid });
+    for (const i of [0, 1, 2, 5]) ports[i].listener = await tcpServer(ports[i].port);
+    overview = await cycle(); assert.equal(overview.rows[0].alarm, false);
+    await expectMessages(delivered + 2);
+    console.log("PASS: a pending alarm survives a channel outage, a configuration change and a reload; a server without an address is reported and isolated");
   }
   const installed = (await rpc("admin:listPlugins")).find(p => p.short === manifest.short);
   assert.equal(installed.version, manifest.version);
@@ -425,6 +466,7 @@ try {
     await matrix.getByText(expected ?? "正常", { exact: true }).waitFor();
     if (direction) await page.screenshot({ path: join(root, `direction-${direction}.png`), fullPage: true });
   }
+  await expectMessages(directionalStart + 4);
   const directionalNotices = pluginMessages().slice(directionalStart).map(body => JSON.parse(body));
   assert.deepEqual(directionalNotices.map(n => n.title), ["服务器疑似被墙", "服务器被墙方向变化", "服务器被墙方向变化", "服务器解除被墙状态"]);
   for (const [index, text] of ["疑似反向墙", "疑似双向墙", "疑似正向墙", "已解除"].entries()) {
@@ -497,6 +539,7 @@ try {
   for (const i of [0, 1, 2]) ports[i].listener = await tcpServer(ports[i].port);
   overview = await cycle();
   assert.ok(overview.rows.every(r => !r.alarm));
+  await expectMessages(mixedStart + 4);
   const mixedNotices = pluginMessages().slice(mixedStart).map(body => JSON.parse(body));
   assert.equal(mixedNotices.length, 4);
   assert.equal(mixedNotices.filter(n => n.message.includes("服务器：Test reverse-only") && !n.message.includes("正向（大陆探针")).length, 2);
@@ -525,6 +568,7 @@ try {
   await overviewFrame.getByRole("heading", { name: "被墙检测总览", exact: true }).waitFor();
   await overviewFrame.getByRole("cell", { name: /Test overseas/ }).waitFor();
   assert.equal(await overviewFrame.locator("header a, header nav").count(), 0);
+  assert.ok((await overviewFrame.locator("footer").innerText()).includes(`被墙检测 ${manifest.version}`));
   await overviewFrame.getByRole("columnheader", { name: "正向 · 境内探针 → 服务器", exact: true }).waitFor();
   // The admin appearance is a host setting, not the OS preference: the embedded page must follow it.
   const frameTheme = () => overviewFrame.locator("html").evaluate(el => [el.dataset.theme, el.dataset.embedded, getComputedStyle(document.body).backgroundColor]);
@@ -676,11 +720,17 @@ try {
   const menuCollapsed = () => configPage.locator(".km-admin-panel-nav").evaluate(el => Number(getComputedStyle(el).opacity) < 0.01);
   async function closeMobileMenu() {
     await waitFor(() => configPage.locator(".km-admin-panel-nav").evaluate(el => getComputedStyle(el).position === "absolute"), "Mobile navigation active");
-    if (!await menuCollapsed()) {
-      try { await configPage.locator(".km-admin-panel-nav button[aria-label]").first().click({ timeout: 5000 }); }
-      catch (error) { if (!await menuCollapsed()) throw error; }
-    }
-    await waitFor(menuCollapsed, "Mobile menu closed");
+    // Right after the resize the drawer can read as collapsed and then animate open.
+    await waitFor(async () => {
+      for (let i = 0; i < 4; i++) {
+        if (!await menuCollapsed()) {
+          await configPage.locator(".km-admin-panel-nav button[aria-label]").first().click({ timeout: 2000 }).catch(() => {});
+          return false;
+        }
+        await sleep(200);
+      }
+      return true;
+    }, "Mobile menu closed");
   }
   await closeMobileMenu();
   await verifyCompactSelection();

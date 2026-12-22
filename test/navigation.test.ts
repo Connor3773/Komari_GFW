@@ -61,7 +61,7 @@ test("direction copy uses mainland-to-server as forward and server-to-mainland a
   assert.match(overview, /反向：受检服务器 → 大陆目标；正向：境内探针 → 受检服务器/);
   assert.match(settings, /由受检服务器主动连接。反向：3 个大陆目标；对照：2 个非大陆目标/);
   assert.match(settings, /由境内探针主动连接受检服务器/);
-  assert.match(settings, /解除要求反向 3\/3、非大陆对照 2\/2 和全部正向探针成功/);
+  assert.match(settings, /解除要求 3 个大陆目标全部可达、非大陆对照达到上面的要求，且多数境内探针可达/);
   assert.match(app, /监测中 · 仅反向检测/);
   assert.match(app, /反向 · 服务器 → 大陆目标/);
   assert.match(app, /正向 · 境内探针 → 服务器/);
@@ -84,12 +84,12 @@ test("pages apply the host theme before first paint and ship no inline script or
 test("manifest and package versions match the page footer", () => {
   assert.equal(manifest.version, JSON.parse(read("package.json")).version);
   assert.equal(manifest.version, JSON.parse(read("package-lock.json")).version);
-  for (const page of ["overview", "settings"]) assert.ok(read(`pages/${page}.html`).includes(`被墙检测 ${manifest.version}`));
+  // scripts/build.mjs fills in the version, so a release cannot ship a stale footer.
+  for (const page of ["overview", "settings"]) assert.match(read(`pages/${page}.html`), /<span>被墙检测 __VERSION__<\/span>/);
 });
 
 test("manifest declares the minimum host version and approved hook permission", () => {
   assert.equal(manifest.komari, ">=1.6.1");
   assert.equal(manifest.permissions.allowHooks, true);
   assert.equal(manifest.short, "komari-gfw");
-  assert.equal(manifest.version, "0.1.9");
 });

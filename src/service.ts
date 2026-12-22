@@ -1,12 +1,18 @@
 import { cleanText, defaultConfig, detectionSignature, forwardEnabled, monitorKeys, reverseAddress, validateConfig } from "./config.ts";
+import { SLOTS } from "./types.ts";
 import { evaluate, newMonitor, resetStreaks, staleAfter } from "./engine.ts";
-import { notificationEvent, safeClient } from "./privacy.ts";
-import type { Client, Config, MetricSeries, Monitor, Notice, NotificationStatus, PingTask, Rpc, Sample, State } from "./types.ts";
+import { groupNotificationEvent, notificationEvent, safeClient } from "./privacy.ts";
+import type { Client, Config, MetricSeries, Monitor, Notice, NotificationStatus, PingTask, Rpc, Sample, State, Target } from "./types.ts";
 import { UserError } from "./errors.ts";
 import { collectRetiredHistory, EVENT_HISTORY_LIMIT, EVENT_HISTORY_MS, prunePingHistory, readPingTasks } from "./retention.ts";
 import { PREFIX, TaskVisibility } from "./visibility.ts";
 
 export interface Store { save(state: State): void }
+const NOTICE_LIFETIME_MS = 86400000;
+const NOTICE_RETRY_MAX_MS = 4 * 3600000;
+// From this many servers changing state together, send one message and suspect the targets.
+const GROUP_MIN = 3;
+const IDLE_SYNC_MS = 5 * 60000;
 // Keep this ownership marker stable across display-name changes and upgrades.
 export { PREFIX } from "./visibility.ts";
 export function initialState(instance: string): State {
@@ -47,6 +53,12 @@ export class Service {
   private retentionAttempt = 0;
   private metricPrefix = "metric_";
   private taskCleanupError = "";
+  private notificationError = "";
+  private lastSync = 0;
+  private stopped = false;
+  private delivery: Promise<void> | null = null;
+  // Servers without any forward test address; true while the last known one is still probed.
+  private unaddressed = new Map<string, boolean>();
 
   constructor(state: State, rpc: Rpc, store: Store, clock = Date.now) {
     this.state = state;
@@ -82,7 +94,7 @@ export class Service {
     const notice = selectionNotice(this.state.config, cfg);
     if (notice) {
       this.state.selectionNotice = notice;
-      this.applyConfig(cfg, "服务器选择变化，旧通知已取消");
+      this.applyConfig(cfg);
     }
   }
 
@@ -90,6 +102,12 @@ export class Service {
     const settings = await this.rpc.call<Record<string, unknown>>("admin:getSettings");
     this.notification = notificationReadiness(settings);
     this.metricPrefix = typeof settings.metric_table_prefix === "string" && settings.metric_table_prefix ? settings.metric_table_prefix : "metric_";
+  }
+
+  // Notification settings only matter for delivery. Failing to read them must not stop detection.
+  async checkNotification(): Promise<void> {
+    try { await this.refreshNotification(); this.notificationError = ""; }
+    catch { this.notificationError = "读取系统通知配置失败，暂用上次读取的结果；检测不受影响，会自动重试。"; }
   }
 
   private taskName(key: string): string { return `${PREFIX}${this.state.instance}:${key}]`; }
@@ -136,10 +154,21 @@ export class Service {
         name: this.taskName(`forward:${target.id}`), target: target.address, type: "tcp",
         interval: cfg.intervalSeconds, clients: cfg.clients, default_on: false,
       });
+      this.unaddressed.clear();
       for (const uuid of cfg.clients.filter(id => forwardEnabled(cfg, id))) {
-        const client = this.clients.find(c => c.uuid === uuid)!;
+        const name = this.taskName(`reverse:${uuid}`);
+        let target: string;
+        try { target = reverseAddress(cfg, this.clients.find(c => c.uuid === uuid)!); }
+        catch {
+          // One server losing its registered IP must not stop the others. Keep probing its
+          // last known address; without one the server falls back to reverse detection.
+          const known = owned.find(t => t.name === name)?.target;
+          this.unaddressed.set(uuid, Boolean(known));
+          if (!known) continue;
+          target = known;
+        }
         desired.set(`reverse:${uuid}`, {
-          name: this.taskName(`reverse:${uuid}`), target: reverseAddress(cfg, client), type: "tcp",
+          name, target, type: "tcp",
           interval: cfg.intervalSeconds, clients: cfg.observers.filter(id => id !== uuid), default_on: false,
         });
       }
@@ -147,11 +176,14 @@ export class Service {
     const changedClients = new Set<string>();
     const nextSources: Record<string, string> = {};
     const used = new Set<number>();
+    const edits: PingTask[] = [];
     for (const [key, want] of desired) {
-      const sourceChanged = () => {
-        for (const uuid of key.startsWith("reverse:") ? [key.slice(8)] : want.clients) changedClients.add(uuid);
+      const forward = key.startsWith("reverse:");
+      const sourceChanged = (affected = want.clients) => {
+        for (const uuid of forward ? [key.slice(8)] : affected) changedClients.add(uuid);
       };
-      nextSources[key] = JSON.stringify({ target: want.target, clients: [...want.clients].sort(), interval: want.interval });
+      // The five targets are shared: adding or removing one server changes nothing for the others.
+      nextSources[key] = JSON.stringify({ target: want.target, interval: want.interval, ...(forward ? { clients: [...want.clients].sort() } : {}) });
       if (nextSources[key] !== this.state.sources[key]) sourceChanged();
       const matches = owned.filter(t => t.name === want.name).sort((a, b) => a.id - b.id);
       let task = matches.find(t => t.id === this.state.tasks[key]) ?? matches[0];
@@ -161,9 +193,14 @@ export class Service {
         task = { ...want, id: result.task_id };
         this.visibility.observe([task]);
         sourceChanged();
-      } else if (task.target !== want.target || task.type !== "tcp" || task.interval !== want.interval || task.default_on || JSON.stringify([...(task.clients ?? [])].sort()) !== JSON.stringify([...want.clients].sort())) {
-        await this.rpc.call("admin:editPingTask", { tasks: [{ ...task, ...want }] });
-        sourceChanged();
+      } else {
+        const bound = task.clients ?? [];
+        const moved = [...want.clients.filter(id => !bound.includes(id)), ...bound.filter(id => !want.clients.includes(id))];
+        const redefined = task.target !== want.target || task.type !== "tcp" || task.interval !== want.interval;
+        if (redefined || task.default_on || moved.length) {
+          edits.push({ ...task, ...want });
+          sourceChanged(redefined ? want.clients : moved);
+        }
       }
       if (this.state.tasks[key] !== task.id) sourceChanged();
       const mappingChanged = this.state.tasks[key] !== task.id;
@@ -173,21 +210,16 @@ export class Service {
       // Persist each creation so an interrupted reconciliation can safely resume.
       if (mappingChanged) this.persist();
     }
-    const pause = owned.filter(t => !used.has(t.id) && ((t.clients ?? []).length || t.default_on));
-    if (pause.length) await this.rpc.call("admin:editPingTask", { tasks: pause.map(t => ({ ...t, clients: [], default_on: false })) });
+    // Every edit restarts the host's Ping timers, so apply all of them in one call.
+    edits.push(...owned.filter(t => !used.has(t.id) && ((t.clients ?? []).length || t.default_on)).map(t => ({ ...t, clients: [], default_on: false })));
+    if (edits.length) await this.rpc.call("admin:editPingTask", { tasks: edits });
     const retiredKey = (key: string) => !cfg.clients.length || (key.startsWith("reverse:") && !forwardEnabled(cfg, key.slice(8)));
     const obsolete = owned.filter(t => !used.has(t.id) && (active || retiredKey(t.name.slice(`${PREFIX}${this.state.instance}:`.length, -1)) || this.state.retiredTasks![t.id]?.deletedAt === null));
     try { await this.deleteOwned(obsolete); this.taskCleanupError = ""; }
     catch { this.taskCleanupError = "旧探测任务清理未完成，将在下次同步重试；已暂停旧任务，不影响当前检测。"; }
     const deleted = new Set(obsolete.map(t => t.id));
     this.state.tasks = Object.fromEntries(Object.entries(this.state.tasks).filter(([key, id]) => !deleted.has(id) && (active ? desired.has(key) : !retiredKey(key))));
-    if (changedClients.size) {
-      this.resetMonitors(changedClients);
-      for (const event of this.state.events) if (event.delivery === "pending" && changedClients.has(event.client)) {
-        event.delivery = "superseded";
-        event.lastError = "探测源变化，旧通知已取消";
-      }
-    }
+    if (changedClients.size) this.resetMonitors(changedClients);
     this.state.sources = nextSources;
     if (!active) for (const monitor of Object.values(this.state.monitors)) { monitor.health = "paused"; resetStreaks(monitor); }
     this.persist();
@@ -206,21 +238,28 @@ export class Service {
     if (revision !== this.state.revision) throw new UserError("配置或服务器列表已变化，请刷新后重试");
     await this.refreshClients();
     const cfg = validateConfig(raw, new Set(this.clients.map(c => c.uuid)));
-    for (const uuid of cfg.clients.filter(id => forwardEnabled(cfg, id))) reverseAddress(cfg, this.clients.find(c => c.uuid === uuid)!);
+    for (const uuid of cfg.clients.filter(id => forwardEnabled(cfg, id))) {
+      const client = this.clients.find(c => c.uuid === uuid)!;
+      try { reverseAddress(cfg, client); }
+      catch (error) { throw new UserError(`「${safeClient(client, cfg.maskIp).name}」：${error instanceof UserError ? error.message : "测试地址无效"}`); }
+    }
     this.state.selectionNotice = selectionNotice(raw as Config, cfg);
-    this.applyConfig(cfg, "检测配置变更，旧通知已取消");
+    this.applyConfig(cfg);
     try { await this.reconcile(); this.lastError = ""; }
     catch { this.lastError = "配置已保存，但探测任务同步失败；会自动重试，请检查宿主日志与插件权限"; }
   }
 
-  private applyConfig(cfg: Config, reason: string): void {
+  private applyConfig(cfg: Config): void {
     const previous = this.state.config;
     const changed = new Set([...previous.clients, ...cfg.clients].filter(id => !previous.clients.includes(id) || !cfg.clients.includes(id) || detectionSignature(cfg, id) !== detectionSignature(previous, id)));
     this.state.config = cfg;
     this.state.revision++;
-    if (changed.size) {
-      this.resetMonitors(changed);
-      for (const event of this.state.events) if (event.delivery === "pending" && changed.has(event.client)) { event.delivery = "superseded"; event.lastError = reason; }
+    if (changed.size) this.resetMonitors(changed);
+    // Alarms survive configuration changes and are never announced twice, so a waiting notice
+    // must survive too. Cancel it only when its server is no longer in the state it reports.
+    for (const event of this.state.events) if (event.delivery === "pending" && this.state.monitors[event.client]?.alarm !== (event.type === "blocked")) {
+      event.delivery = "superseded";
+      event.lastError = "服务器已移出检测，通知已取消";
     }
     this.persist();
   }
@@ -259,54 +298,64 @@ export class Service {
     return data;
   }
 
+  // One complete cycle in order. The plugin runs the same steps, but does not wait for delivery.
   async tick(): Promise<void> {
+    await this.poll();
+    await this.deliver();
+    await this.maintainHistory();
+  }
+
+  // While monitoring is off there is nothing to sample; an occasional sync still notices
+  // deleted servers. Unfinished work keeps the normal pace.
+  idle(): boolean {
+    return !this.state.config.enabled && !this.lastError && !this.taskCleanupError && this.clock() - this.lastSync < IDLE_SYNC_MS;
+  }
+
+  async poll(): Promise<void> {
     const now = this.clock();
     let stage = "服务器列表";
     try {
       await this.refreshClients();
       stage = "任务同步";
       await this.reconcile();
-      stage = "通知配置";
-      await this.refreshNotification();
-      if (!this.state.config.enabled) { this.lastError = ""; return; }
-      stage = "原始指标查询";
-      const data = await this.samples(now);
-      stage = "状态判定";
-      for (const uuid of this.state.config.clients) {
-        const monitor = this.state.monitors[uuid] ??= newMonitor(now);
-        for (const transition of evaluate(monitor, data[uuid] ?? {}, this.state.config, uuid, now)) {
-          for (const old of this.state.events) if (old.client === uuid && old.delivery === "pending") old.delivery = "superseded";
-          const event: Notice = { ...transition, id: `${uuid}:${transition.type}:${transition.at}`, client: uuid, delivery: "pending", attempts: 0, nextAttemptAt: now, lastError: "" };
-          if (!this.state.events.some(e => e.id === event.id)) this.state.events.push(event);
+      this.lastSync = now;
+      if (this.state.config.enabled) {
+        stage = "原始指标查询";
+        const data = await this.samples(now);
+        stage = "状态判定";
+        for (const uuid of this.state.config.clients) {
+          const monitor = this.state.monitors[uuid] ??= newMonitor(now);
+          for (const transition of evaluate(monitor, data[uuid] ?? {}, this.state.config, uuid, now)) {
+            for (const old of this.state.events) if (old.client === uuid && old.delivery === "pending") { old.delivery = "superseded"; old.lastError = "状态已再次变化，以后一条通知为准"; }
+            const event: Notice = { ...transition, id: `${uuid}:${transition.type}:${transition.at}`, client: uuid, delivery: "pending", attempts: 0, nextAttemptAt: now, lastError: "" };
+            if (!this.state.events.some(e => e.id === event.id)) this.state.events.push(event);
+          }
         }
+        this.lastPoll = now;
+        this.persist();
       }
-      this.trimHistory();
-      this.lastPoll = now;
       this.lastError = "";
-      this.persist();
-      await this.deliver();
     } catch (error) {
       const kind = error instanceof TypeError ? "TypeError" : "Error";
       this.lastError = `${stage}失败 (${kind})，已停止连续计数；检查数据可用性、服务器选择和插件权限`;
       for (const m of Object.values(this.state.monitors)) { m.health = "unknown"; resetStreaks(m); }
       this.persist();
-    } finally {
-      await this.maintainHistory();
     }
+    await this.checkNotification();
   }
 
   private trimHistory(): void {
     const now = this.clock();
-    for (const event of this.state.events) if (event.delivery === "pending" && now - event.at > 86400000) {
+    for (const event of this.state.events) if (event.delivery === "pending" && now - event.at > NOTICE_LIFETIME_MS) {
       event.delivery = "failed";
-      event.lastError = "通知已过期，不再补发";
+      event.lastError = "24 小时内未能送达，不再补发";
     }
     const pending = this.state.events.filter(e => e.delivery === "pending");
     const settled = this.state.events.filter(e => e.delivery !== "pending" && now - e.at <= EVENT_HISTORY_MS).slice(-EVENT_HISTORY_LIMIT);
     this.state.events = [...settled, ...pending].sort((a, b) => a.at - b.at);
   }
 
-  private async maintainHistory(): Promise<void> {
+  async maintainHistory(): Promise<void> {
     const now = this.clock();
     if (now - this.retentionAttempt < 3600000 || (!Object.keys(this.state.tasks).length && !Object.keys(this.state.retiredTasks!).length)) return;
     this.retentionAttempt = now;
@@ -325,26 +374,55 @@ export class Service {
     }
   }
 
-  async deliver(): Promise<void> {
+  // Runs beside polling: a slow channel must not delay detection or the pages.
+  deliver(): Promise<void> {
+    return this.delivery ??= this.deliverDue().finally(() => { this.delivery = null; });
+  }
+
+  // Finish the message in flight, start no other.
+  async stop(): Promise<void> { this.stopped = true; await this.delivery?.catch(() => undefined); }
+
+  private async deliverDue(): Promise<void> {
     if (!this.notification.ready || !this.state.config.enabled) return;
+    this.trimHistory();
     const now = this.clock();
-    const due = this.state.events.filter(e => e.delivery === "pending" && e.nextAttemptAt <= now).slice(0, 5);
-    for (const event of due) {
-      if (event.attempts >= 5) { event.delivery = "failed"; event.lastError = "已达到发送尝试上限；上次投递结果可能未知"; this.persist(); continue; }
-      const client = this.clients.find(c => c.uuid === event.client);
-      if (!client || now - event.at > 86400000) { event.delivery = "failed"; event.lastError = "通知过期或服务器已删除"; this.persist(); continue; }
-      event.attempts++;
-      event.nextAttemptAt = now + Math.min(1800000, 30000 * 2 ** (event.attempts - 1));
-      this.persist();
-      try {
-        await this.rpc.call("admin:sendNotification", { event: notificationEvent(event, client, this.state.config) });
-        event.delivery = "sent"; event.sentAt = this.clock(); event.lastError = "";
-      } catch {
-        event.lastError = "系统通知发送失败，请检查渠道；网络超时后的重试可能重复投递";
-        if (event.attempts >= 5) event.delivery = "failed";
+    for (const type of ["blocked", "recovered"] as const) {
+      const due = this.state.events.filter(e => e.type === type && e.delivery === "pending" && e.nextAttemptAt <= now && this.clients.some(c => c.uuid === e.client));
+      if (!due.length || this.awaitingOthers(due, type, now)) continue;
+      for (const group of due.length >= GROUP_MIN ? [due] : due.map(event => [event])) {
+        if (this.stopped) return;
+        await this.send(group.filter(event => event.delivery === "pending"));
       }
-      this.persist();
     }
+  }
+
+  // Servers failing together reach the threshold a few seconds or one round apart. Give the
+  // others that long to join the first message, but only when they would make a group.
+  private awaitingOthers(due: Notice[], type: Notice["type"], now: number): boolean {
+    if (due.some(event => event.attempts || now - event.at > staleAfter(this.state.config))) return false;
+    const confirming = Object.values(this.state.monitors).filter(m => type === "blocked" ? !m.alarm && m.failureStreak > 0 : m.alarm && m.recoveryStreak > 0).length;
+    return confirming > 0 && due.length + confirming >= GROUP_MIN;
+  }
+
+  private async send(events: Notice[]): Promise<void> {
+    if (!events.length) return;
+    const { config } = this.state;
+    for (const event of events) {
+      event.attempts++;
+      // Doubling keeps the extra delay after an outage no longer than the outage itself.
+      event.nextAttemptAt = this.clock() + Math.min(NOTICE_RETRY_MAX_MS, 30000 * 2 ** (event.attempts - 1));
+    }
+    this.persist();
+    const message = events.length > 1
+      ? groupNotificationEvent(events, this.clients, config, this.failingTargets().filter(t => t.id.startsWith("cn")).length === 3)
+      : notificationEvent(events[0], this.clients.find(c => c.uuid === events[0].client)!, config);
+    try {
+      await this.rpc.call("admin:sendNotification", { event: message });
+      for (const event of events) { event.delivery = "sent"; event.sentAt = this.clock(); event.lastError = ""; }
+    } catch {
+      for (const event of events) if (event.delivery === "pending") event.lastError = "系统通知发送失败，请检查渠道；会在 24 小时内重试，网络超时后的重试可能重复投递";
+    }
+    this.persist();
   }
 
   async testNotification(): Promise<void> {
@@ -377,8 +455,44 @@ export class Service {
     this.persist();
   }
 
+  private fresh(monitor: Monitor | undefined, key: string): boolean {
+    const sample = monitor?.latest[key];
+    return !!sample && this.clock() - sample.at <= staleAfter(this.state.config);
+  }
+
+  // Targets unreachable from nearly every server at once are the likelier culprit.
+  private failingTargets(): Target[] {
+    const { targets, clients } = this.state.config;
+    return targets.filter(({ id }) => {
+      const values = clients.map(uuid => this.state.monitors[uuid]).filter(m => this.fresh(m, id)).map(m => m.latest[id].value);
+      return values.length >= GROUP_MIN && values.filter(value => value < 0).length >= values.length * 0.8;
+    });
+  }
+
+  // Standing conditions that weaken detection without stopping it.
+  private warnings(): string[] {
+    const cfg = this.state.config;
+    if (!cfg.enabled) return [];
+    const name = (uuid: string) => { const client = this.clients.find(c => c.uuid === uuid); return client ? `「${safeClient(client, cfg.maskIp).name}」` : "「已删除服务器」"; };
+    const result = [this.notificationError].filter(Boolean);
+    for (const [kept, effect] of [[true, "正向检测沿用上次的地址"], [false, "暂时只做反向检测"]] as const) {
+      const servers = [...this.unaddressed].filter(([, known]) => known === kept).map(([uuid]) => name(uuid));
+      if (servers.length) result.push(`${servers.join("")}没有可用的登记 IP，也没有填写测试地址，${effect}。`);
+    }
+    if (this.lastError) return result;
+    const silent = cfg.observers.filter(observer => {
+      const monitors = cfg.clients.filter(id => id !== observer && forwardEnabled(cfg, id) && this.unaddressed.get(id) !== false)
+        .map(id => this.state.monitors[id]).filter(m => m && this.clock() - m.effectiveSince > staleAfter(cfg));
+      return monitors.length > 0 && monitors.every(m => !this.fresh(m, `reverse:${observer}`));
+    });
+    if (silent.length) result.push(`境内探针${silent.map(name).join("")}没有上报结果，已暂不计入正向判定；全部探针都无结果时只做反向检测。`);
+    const failing = this.failingTargets();
+    if (failing.length) result.push(`探测目标${failing.map(t => `「${t.name}」`).join("")}在八成以上的受检服务器上不通，可能是目标自身或其线路故障，请核对目标地址。`);
+    return result;
+  }
+
   settings() {
-    return { config: this.state.config, revision: this.state.revision, clients: this.clients.map(c => safeClient(c, this.state.config.maskIp)), notification: this.notification, lastError: this.lastError, retentionError: [this.retentionError, this.taskCleanupError].filter(Boolean).join(" "), visibilityError: this.visibility.lastError, visibilityDiagnostics: this.visibility.diagnostics, selectionNotice: this.state.selectionNotice ?? "", selectionNoticeRevision: this.state.revision };
+    return { config: this.state.config, revision: this.state.revision, clients: this.clients.map(c => safeClient(c, this.state.config.maskIp)), notification: this.notification, lastError: this.lastError, warnings: this.warnings(), retentionError: [this.retentionError, this.taskCleanupError].filter(Boolean).join(" "), visibilityError: this.visibility.lastError, visibilityDiagnostics: this.visibility.diagnostics, selectionNotice: this.state.selectionNotice ?? "", selectionNoticeRevision: this.state.revision };
   }
 
   snapshot() {
@@ -387,10 +501,13 @@ export class Service {
       const client = this.clients.find(c => c.uuid === uuid) ?? { uuid, name: "服务器已删除", ipv4: "", ipv6: "", group: "" };
       const m: Monitor = this.state.monitors[uuid] ?? newMonitor(now);
       const keys = monitorKeys(cfg, uuid);
-      const stale = keys.some(k => !m.latest[k] || now - m.latest[k].at > staleAfter(cfg));
+      const stale = SLOTS.some(k => !this.fresh(m, k));
+      const probes = keys.filter(k => k.startsWith("reverse:"));
       return {
         ...safeClient(client, cfg.maskIp), alarm: m.alarm, blockedSince: m.blockedSince,
         forwardEnabled: forwardEnabled(cfg, uuid),
+        // No probe result left: this server is currently judged by the five targets alone.
+        forwardSilent: cfg.enabled && !stale && probes.length > 0 && now - m.effectiveSince > staleAfter(cfg) && !probes.some(k => this.fresh(m, k)),
         alarmDirection: m.alarm ? (forwardEnabled(cfg, uuid) ? m.alarmDirection ?? "both" : "basic") : null,
         candidateDirection: cfg.enabled && !stale && m.health === "suspect" ? m.candidateDirection ?? null : null,
         health: !cfg.enabled ? "paused" : stale && m.health !== "initializing" ? "unknown" : m.health,
@@ -405,7 +522,7 @@ export class Service {
     return {
       now, enabled: cfg.enabled, strict: cfg.strict, intervalSeconds: cfg.intervalSeconds,
       failureThreshold: cfg.failureThreshold, recoveryThreshold: cfg.recoveryThreshold,
-      rows, targets: cfg.targets, lastPoll: this.lastPoll, lastError: this.lastError, retentionError: [this.retentionError, this.taskCleanupError].filter(Boolean).join(" "), visibilityError: this.visibility.lastError, visibilityDiagnostics: this.visibility.diagnostics, selectionNotice: this.state.selectionNotice ?? "", selectionNoticeRevision: this.state.revision, notification: this.notification,
+      rows, targets: cfg.targets, lastPoll: this.lastPoll, lastError: this.lastError, warnings: this.warnings(), retentionError: [this.retentionError, this.taskCleanupError].filter(Boolean).join(" "), visibilityError: this.visibility.lastError, visibilityDiagnostics: this.visibility.diagnostics, selectionNotice: this.state.selectionNotice ?? "", selectionNoticeRevision: this.state.revision, notification: this.notification,
       events: this.state.events.slice(-100).reverse().map(e => ({ ...e, name: safeClient(this.clients.find(c => c.uuid === e.client) ?? { uuid: e.client, name: "已删除服务器", ipv4: "", ipv6: "", group: "" }, cfg.maskIp).name })),
     };
   }

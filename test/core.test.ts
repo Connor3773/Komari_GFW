@@ -20,6 +20,9 @@ test("confirmed defaults, no unsolicited monitoring", () => {
   assert.equal(cfg.strict, false);
   assert.equal(cfg.targets[0].address, "gd-ct-v4.ip.zstaticcdn.com:80");
   assert.equal(cfg.targets[4].address, "9.9.9.9:443");
+  // An outage of one provider must never take all three mainland targets down together.
+  const providers = cfg.targets.slice(0, 3).map(t => t.address.split(":")[0].split(".").slice(-2).join("."));
+  assert.ok(new Set(providers).size > 1);
   assert.deepEqual(validateConfig(cfg), cfg);
 });
 for (const address of ["probe.example.com:443", "203.0.113.10:443", "[2001:db8::1]:443", "xn--fiqs8s.example:80"]) {
@@ -135,6 +138,7 @@ test("event is redacted and never asks host to hydrate Client records", () => {
   assert.deepEqual(result.clients, []);
   assert.ok(!JSON.stringify(result).includes("203.0.113.123"));
   assert.ok(result.message.includes("203.0.*.*"));
+  assert.ok(result.message.includes("检测时间：2026-01-01 08:00:00（北京时间）"));
 });
 
 for (const type of ["blocked", "recovered"] as const) test(`notification title and direction evidence (${type})`, () => {
@@ -171,7 +175,7 @@ for (const strict of [false, true]) for (const overseasRequired of [1, 2]) test(
     assert.equal(events[0]?.direction ?? null, direction, `direction bits ${bits}`);
     assert.equal(state.alarmDirection, direction);
     const alarm = newMonitor(epoch); alarm.alarm = true; alarm.blockedSince = epoch;
-    assert.equal(round(alarm, cfg, 1, values).some(e => e.type === "recovered"), values.every(x => x >= 0), `recovery bits ${bits}`);
+    assert.equal(round(alarm, cfg, 1, values).some(e => e.type === "recovered"), cnUp && values.slice(3, 5).filter(x => x >= 0).length >= overseasRequired && (!strict || forwardUp), `recovery bits ${bits}`);
   }
 });
 

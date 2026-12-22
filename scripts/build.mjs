@@ -14,7 +14,11 @@ const result = await build({ entryPoints: ["src/plugin.ts"], bundle: true, write
 const files = { "komari-plugin.json": strToU8(JSON.stringify(manifest, null, 2)), "script.js": result.outputFiles[0].contents, "LICENSE": new Uint8Array(await readFile("LICENSE")) };
 const pageFiles = ["app.js", "overview.html", "settings.html", "style.css"];
 if (JSON.stringify((await readdir("pages")).sort()) !== JSON.stringify(pageFiles)) throw new Error("Unexpected page files; review the package allowlist before building");
-for (const name of pageFiles) files[`pages/${name}`] = new Uint8Array(await readFile(`pages/${name}`));
+for (const name of pageFiles) {
+  const content = await readFile(`pages/${name}`, "utf8");
+  if (name.endsWith(".html") && content.split("__VERSION__").length !== 2) throw new Error(`${name} must contain one version placeholder`);
+  files[`pages/${name}`] = strToU8(content.replace("__VERSION__", manifest.version));
+}
 const zipFiles = Object.fromEntries(Object.entries(files).map(([path, content]) => [path, [content, { mtime: new Date(2026, 0, 1, 0, 0, 0) }]]));
 const archive = zipSync(zipFiles, { level: 9 });
 const roundTrip = unzipSync(archive);

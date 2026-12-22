@@ -149,7 +149,7 @@ const errorText = error => error.name === "AbortError" ? "请求超时，操作�
 // Standing problems reported by the service. They stay until the service clears them.
 function renderWarnings(data) {
   const open = (data.visibilityDiagnostics ?? []).filter(item => item.recoveredAt == null).length;
-  const lines = [actionError, data.lastError, data.retentionError,
+  const lines = [actionError, data.lastError, ...(data.warnings ?? []), data.retentionError,
     data.visibilityError ? `有 ${open || 1} 类接口响应暂时无法安全过滤，对应数据已被拦截。详情见页面底部的“接口过滤诊断”。` : ""].filter(Boolean);
   const box = $("message");
   box.replaceChildren(...lines.map(line => node("div", line)));
@@ -302,6 +302,7 @@ function renderRows() {
     if (row.health === "suspect" && (!row.alarm || row.candidateDirection !== row.alarmDirection)) details.push(`${row.alarm ? `转为${blockText(row.candidateDirection)}，确认` : "告警确认"} ${row.failureStreak}/${view.failureThreshold}`);
     else if (row.alarm && row.health === "healthy") details.push(`恢复确认 ${row.recoveryStreak}/${view.recoveryThreshold}`);
     else if (row.alarm && row.health !== "suspect") details.push(`当前${healthText[row.health]}`);
+    if (row.forwardSilent) details.push("探针无数据，暂按反向判定");
     for (const text of details) status.append(node("div", text, "detail"));
     tr.append(server, status);
     for (const group of [reverse, control]) for (const [index, target] of group.entries()) {

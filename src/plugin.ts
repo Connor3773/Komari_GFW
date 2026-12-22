@@ -29,7 +29,8 @@ function json(res: Response, status: number, data: unknown) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.end(JSON.stringify(data));
 }
-function route(method: string, name: string, action: (body: Record<string, unknown>) => Promise<unknown>) {
+// Only actions that change state take the lock. Reading or sending must never wait for a poll.
+function route(method: string, name: string, action: (body: Record<string, unknown>) => Promise<unknown>, locked = true) {
   server.route(method, `/api/admin/plugins/komari-gfw/${name}`, async (req, res) => {
     if (!req.context?.principal?.roles?.includes("admin")) return json(res, 403, { error: "需要管理员身份" });
     if (stopping) return json(res, 503, { error: "插件正在停止" });
@@ -38,7 +39,7 @@ function route(method: string, name: string, action: (body: Record<string, unkno
     if ((req.body ?? "").length > 200000) return json(res, 413, { error: "请求过大" });
     try {
       const body = req.body ? JSON.parse(req.body) : {};
-      const result = await exclusive(() => action(body));
+      const result = await (locked ? exclusive(() => action(body)) : action(body));
       json(res, 200, result ?? { ok: true });
     } catch (error) {
       // RPC errors can contain channel URLs or credentials. Never return them verbatim.
@@ -47,6 +48,9 @@ function route(method: string, name: string, action: (body: Record<string, unkno
     }
   });
 }
+
+const logFailure = () => console.error("被墙检测状态持久化失败");
+function deliver(): void { if (!stopping) service.deliver().catch(logFailure); }
 
 async function load() {
   fs.mkdirSync(__storageDir__, { recursive: true });
@@ -62,24 +66,27 @@ async function load() {
   service = new Service(state, server, store);
   new PingResponseFilter(service.visibility, crypto.randomBytes(16).toString("hex")).register(server);
   service.persist();
-  route("GET", "overview", async () => service.snapshot());
-  route("GET", "settings", async () => { await service.refreshClients(); await service.refreshNotification(); return service.settings(); });
+  route("GET", "overview", async () => service.snapshot(), false);
+  route("GET", "settings", async () => { await service.refreshClients(); await service.checkNotification(); return service.settings(); });
   route("POST", "settings", async body => { await service.saveConfig(body.config, body.revision); return service.settings(); });
   route("POST", "ack-selection", async body => { service.acknowledgeSelection(body.revision, body.notice); return { ok: true }; });
-  route("POST", "test-notification", async () => { await service.testNotification(); return { ok: true }; });
+  route("POST", "test-notification", async () => { await service.testNotification(); return { ok: true }; }, false);
   route("POST", "cleanup", async body => { if (body.confirm !== "DELETE_PLUGIN_TASKS") throw new UserError("请确认删除插件任务和探测历史"); await service.cleanup(); return { ok: true }; });
-  route("POST", "refresh", async () => { await service.tick(); return service.snapshot(); });
+  route("POST", "refresh", async () => { await service.poll(); deliver(); return service.snapshot(); });
   server.cron("@every 10s", () => {
-    if (stopping || polling) return;
+    if (stopping || polling || service.idle()) return;
     polling = true;
-    exclusive(() => service.tick()).catch(() => console.error("被墙检测状态持久化失败")).finally(() => { polling = false; });
+    exclusive(() => service.poll()).then(deliver).then(() => stopping ? undefined : exclusive(() => service.maintainHistory())).catch(logFailure).finally(() => { polling = false; });
   });
-  await service.tick();
+  await exclusive(() => service.poll());
+  deliver();
+  await exclusive(() => service.maintainHistory());
   console.log("被墙检测已加载");
 }
 
 async function unload() {
   stopping = true;
+  await service?.stop();
   await exclusive(async () => {
     if (service) { await service.reconcile(true); service.persist(); }
   });

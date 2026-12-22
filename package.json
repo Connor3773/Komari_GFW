@@ -1,6 +1,6 @@
 {
   "name": "komari-gfw",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -14,7 +14,8 @@
     "build": "node scripts/build.mjs",
     "check": "npm run typecheck && npm test && npm run build",
     "audit:public": "node scripts/audit-public.mjs",
-    "test:host": "node scripts/host-test.mjs"
+    "test:host": "node scripts/host-test.mjs",
+    "version": "node scripts/sync-version.mjs"
   },
   "devDependencies": {
     "@komari-monitor/plugin-sdk": "1.4.3",

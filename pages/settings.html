@@ -32,7 +32,7 @@
             <label class="field">检测间隔（秒）<input id="interval" type="number" min="30" max="300" required><small>30 – 300</small></label>
             <label class="field">告警确认次数<input id="failure" type="number" min="1" max="10" required><small>连续异常几轮后告警</small></label>
             <label class="field">恢复确认次数<input id="recovery" type="number" min="1" max="10" required><small>连续正常几轮后解除</small></label>
-            <label class="field">非大陆对照要求<select id="overseas"><option value="1">至少 1 个可达</option><option value="2">2 个全部可达</option></select><small>满足后才判定为疑似被墙</small></label>
+            <label class="field">非大陆对照要求<select id="overseas"><option value="1">至少 1 个可达</option><option value="2">2 个全部可达</option></select><small>告警和解除都按此要求判断</small></label>
           </div>
           <div class="option-row">
             <label class="switch"><input id="mask" class="toggle" type="checkbox">隐藏服务器 IP 后两段</label>
@@ -47,7 +47,7 @@
             </div>
           </div>
           <div id="targets" class="target-grid"></div>
-          <p class="note">地址格式为 域名:端口、IPv4:端口 或 [IPv6]:端口。域名由各服务器的 Agent 在本地解析，DNS 或目标自身故障同样会导致探测失败。默认的大陆目标都在广东，不能代表所有地区。</p>
+          <p class="note">地址格式为 域名:端口、IPv4:端口 或 [IPv6]:端口。域名由各服务器的 Agent 在本地解析，DNS 或目标自身故障同样会导致探测失败。目标请使用仅有 IPv4 记录的域名或 IPv4 地址，否则双栈服务器可能经 IPv6 连通而漏判；三个大陆目标不要都来自同一服务商，否则它故障时所有服务器都会误报。</p>
         </section>
         <section class="panel">
           <div class="panel-head">
@@ -63,10 +63,10 @@
               <label class="sr-only" for="observer-search">搜索境内探针</label>
               <input id="observer-search" type="search" placeholder="搜索名称、分组或 IP">
             </div>
-            <p>选择位于境内、控制通道稳定的服务器，最多 20 台。探针不会探测自己。</p>
+            <p>选择位于境内、控制通道稳定的服务器，最多 20 台。探针不会探测自己；没有上报结果的探针暂不计入，其余按多数判定。</p>
             <div id="observers" class="selection-grid server-selection" role="region" aria-label="境内探针列表" tabindex="0"></div>
           </div>
-          <p class="note">开启正向检测的服务器，单向异常和方向变化都会在连续确认后通知；解除要求反向 3/3、非大陆对照 2/2 和全部正向探针成功。其余服务器只按 5 个探测目标判断是否疑似被墙，不等待正向结果。</p>
+          <p class="note">开启正向检测的服务器，单向异常和方向变化都会在连续确认后通知；解除要求 3 个大陆目标全部可达、非大陆对照达到上面的要求，且多数境内探针可达。其余服务器只按 5 个探测目标判断是否疑似被墙，不等待正向结果。</p>
         </section>
         <section class="panel">
           <div class="panel-head">
@@ -114,7 +114,7 @@
     </details>
     <footer>
       <span>配置和检测结果仅管理员可见。任务隐藏属于展示层过滤，不是访问隔离。</span>
-      <span>被墙检测 0.1.9</span>
+      <span>被墙检测 __VERSION__</span>
     </footer>
   </main>
 </body>

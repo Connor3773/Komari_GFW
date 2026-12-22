@@ -6,9 +6,11 @@ export function defaultConfig(): Config {
   return {
     enabled: false, intervalSeconds: 60, failureThreshold: 3, recoveryThreshold: 3,
     overseasRequired: 1, maskIp: true, clients: [], strict: false, observers: [], reverse: {},
+    // No single provider may own all three mainland targets: its outage would look like a
+    // block on every server. IPv4-only, so a dual-stack server cannot answer over IPv6.
     targets: [
       { id: "cn1", name: "广东电信", address: "gd-ct-v4.ip.zstaticcdn.com:80" },
-      { id: "cn2", name: "广东联通", address: "gd-cu-v4.ip.zstaticcdn.com:80" },
+      { id: "cn2", name: "北京联通", address: "123.125.81.6:53" },
       { id: "cn3", name: "广东移动", address: "gd-cm-v4.ip.zstaticcdn.com:80" },
       { id: "global1", name: "Cloudflare", address: "1.1.1.1:443" },
       { id: "global2", name: "Quad9", address: "9.9.9.9:443" },

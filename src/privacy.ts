@@ -4,6 +4,11 @@ export function blockText(direction: BlockDirection): string {
   return { basic: "疑似被墙", forward: "疑似正向墙", reverse: "疑似反向墙", both: "疑似双向墙" }[direction];
 }
 
+// Readers and monitored routes are in mainland China; the host may run in any time zone.
+export function beijingTime(at: number): string {
+  return `${new Date(at + 8 * 3600000).toISOString().slice(0, 19).replace("T", " ")}（北京时间）`;
+}
+
 export function maskAddress(ip: string, enabled: boolean): string {
   if (!ip) return "未登记";
   if (!enabled) return ip;
@@ -45,10 +50,36 @@ export function notificationEvent(event: Notice, client: Client, config: Config)
     `非大陆对照（受检服务器到非大陆目标）：${event.overseas}/2 可达`,
     ...(event.reverseTotal ? [`正向（大陆探针到受检服务器）：${event.reverse}/${event.reverseTotal} 可达（正向检测）`] : []),
     ...(!blocked ? [`异常持续：${Math.max(0, Math.round((event.at - event.since) / 60000))} 分钟`] : []),
-    `检测时间：${new Date(event.at).toISOString()}`,
+    `检测时间：${beijingTime(event.at)}`,
   ];
   return {
     event: changed ? "服务器被墙方向变化" : blocked ? "服务器疑似被墙" : "服务器解除被墙状态",
     clients: [], time: new Date(event.at).toISOString(), message: lines.join("\n"), emoji: "",
+  };
+}
+
+const GROUP_LINES = 20;
+// One message for servers that changed state together. Chat channels limit message length.
+export function groupNotificationEvent(events: Notice[], clients: Client[], config: Config, targetOutage: boolean) {
+  const blocked = events[0].type === "blocked";
+  const at = Math.max(...events.map(event => event.at));
+  const lines = events.slice(0, GROUP_LINES).map(event => {
+    const client = clients.find(c => c.uuid === event.client)!;
+    const safe = safeClient(client, config.maskIp);
+    const direction = event.direction ?? (event.reverseTotal ? "both" : "basic");
+    const changed = blocked && event.previousDirection && event.previousDirection !== direction;
+    const state = blocked ? `${changed ? `${blockText(event.previousDirection!)} → ` : ""}${blockText(direction)}` : `已解除，异常持续 ${Math.max(0, Math.round((event.at - event.since) / 60000))} 分钟`;
+    return `${safe.name}（${client.ipv4 ? safe.ipv4 : safe.ipv6 || "未登记 IP"}）：${state}`;
+  });
+  return {
+    event: blocked ? "多台服务器疑似被墙" : "多台服务器解除被墙状态",
+    clients: [], time: new Date(at).toISOString(), emoji: "",
+    message: [
+      `服务器数量：${events.length} 台（共检测 ${config.clients.length} 台）`,
+      ...(blocked && targetOutage ? ["可能原因：大陆目标或其线路故障，多数受检服务器同时不通"] : []),
+      ...lines,
+      ...(events.length > GROUP_LINES ? [`其余 ${events.length - GROUP_LINES} 台见被墙检测总览`] : []),
+      `检测时间：${beijingTime(at)}`,
+    ].join("\n"),
   };
 }

@@ -21,3 +21,32 @@ jobs:
       - run: npm ci
       - run: npm run audit:public
       - run: npm run check
+  host:
+    name: Komari ${{ matrix.komari }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - komari: 1.6.1
+            sha256: 3deeb5607a229c506fa1e4fba06aae2083c9f20b7909cbf485c7b60c118c739e
+          - komari: 1.7.0
+            sha256: 86d29588d92c0346caf2cdc90c325f4912d18d6813a5a39109769b3850bf1a4d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build
+      - name: Download the official Komari binary
+        run: |
+          mkdir -p .local
+          curl -sSfL --retry 3 -o .local/komari "https://github.com/komari-monitor/komari/releases/download/${{ matrix.komari }}/komari-linux-amd64"
+          echo "${{ matrix.sha256 }}  .local/komari" | sha256sum --check
+          chmod +x .local/komari
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run test:host

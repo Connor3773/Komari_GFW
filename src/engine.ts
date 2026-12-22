@@ -1,4 +1,5 @@
 import { forwardEnabled, monitorKeys } from "./config.ts";
+import { SLOTS } from "./types.ts";
 import type { BlockDirection, Config, Evidence, Monitor, Sample, Transition } from "./types.ts";
 
 export function newMonitor(now: number, previous?: Monitor): Monitor {
@@ -22,6 +23,7 @@ export function evaluate(state: Monitor, samples: Record<string, Sample[]>, conf
   // Pre-0.1.5 strict alarms could only be bidirectional. Keep them without replay.
   state.alarmDirection = state.alarm ? (strict ? state.alarmDirection ?? "both" : "basic") : null;
   const keys = monitorKeys(config, uuid);
+  const probes = keys.filter(k => k.startsWith("reverse:"));
   const events: Transition[] = [];
   const skew = Math.min(15000, config.intervalSeconds * 450);
   const freshness = staleAfter(config);
@@ -36,37 +38,54 @@ export function evaluate(state: Monitor, samples: Record<string, Sample[]>, conf
     if (latest && latest.at > (state.latest[key]?.at ?? 0)) state.latest[key] = latest;
     queues[key] = sorted.filter(s => s.at > (state.after[key] ?? 0));
   }
-  while (keys.every(k => queues[k].length)) {
-    const times = keys.map(k => queues[k][0].at);
+  // A probe that has gone silent must not block detection. Until it has been silent for
+  // the whole freshness window its result may still be on the way, so wait for it.
+  const settling = now - state.effectiveSince <= freshness;
+  const active = probes.filter(k => state.latest[k] ? now - state.latest[k].at <= freshness : settling);
+  // Every round is anchored on the five targets; forward probes join it when they report in time.
+  while (SLOTS.every(k => queues[k].length)) {
+    const times = SLOTS.map(k => queues[k][0].at);
     const min = Math.min(...times), max = Math.max(...times);
     if (max - min > skew) {
-      for (const key of keys.filter(k => queues[k][0].at === min)) state.after[key] = queues[key].shift()!.at;
+      for (const key of SLOTS.filter(k => queues[k][0].at === min)) state.after[key] = queues[key].shift()!.at;
       resetStreaks(state);
       continue;
     }
+    for (const key of probes) while (queues[key].length && queues[key][0].at < max - skew) state.after[key] = queues[key].shift()!.at;
+    if (active.some(k => !queues[k].length)) break;
+    const present = active.filter(k => queues[k][0].at <= min + skew);
     const round: Record<string, Sample> = {};
-    for (const key of keys) {
+    for (const key of [...SLOTS, ...present]) {
       round[key] = queues[key].shift()!;
       state.after[key] = round[key].at;
     }
-    if (state.lastRoundAt !== null && max - state.lastRoundAt > config.intervalSeconds * 1600) resetStreaks(state);
-    state.lastRoundAt = max;
+    const roundAt = Math.max(...Object.values(round).map(s => s.at));
+    // Komari restarts the timer of every Ping task whenever any one is edited, so two
+    // consecutive rounds can be almost two intervals apart without a round being lost.
+    if (state.lastRoundAt !== null && roundAt - state.lastRoundAt > freshness) resetStreaks(state);
+    state.lastRoundAt = roundAt;
     const evidence: Evidence = {
       mainland: ["cn1", "cn2", "cn3"].filter(k => round[k].value >= 0).length,
       overseas: ["global1", "global2"].filter(k => round[k].value >= 0).length,
-      reverse: keys.filter(k => k.startsWith("reverse:") && round[k].value >= 0).length,
-      reverseTotal: keys.filter(k => k.startsWith("reverse:")).length,
+      reverse: present.filter(k => round[k].value >= 0).length,
+      reverseTotal: present.length,
     };
+    const control = evidence.overseas >= config.overseasRequired;
+    // Majority of the probes that reported; a tie or an empty round decides nothing.
+    const reached = evidence.reverse * 2 - evidence.reverseTotal;
+    const forward = !strict ? "off" : !active.length ? "silent" : reached > 0 ? "up" : reached < 0 ? "down" : "undecided";
     let direction: BlockDirection | null = null;
-    if (evidence.overseas >= config.overseasRequired) {
-      if (!strict) direction = evidence.mainland === 0 ? "basic" : null;
-      else if (evidence.reverseTotal > 0) {
-        if (evidence.mainland === 0 && evidence.reverse === 0) direction = "both";
-        else if (evidence.mainland === 0 && evidence.reverse === evidence.reverseTotal) direction = "reverse";
-        else if (evidence.mainland === 3 && evidence.reverse === 0) direction = "forward";
-      }
-    }
-    const healthy = evidence.mainland === 3 && evidence.overseas === 2 && evidence.reverse === evidence.reverseTotal;
+    if (control && evidence.mainland === 0) {
+      if (forward === "off") direction = "basic";
+      else if (forward === "up") direction = "reverse";
+      else if (forward === "down") direction = "both";
+      // Losing the probes is not a direction change of an alarm that already covers this.
+      else if (forward === "silent") direction = state.alarm && state.alarmDirection !== "forward" ? state.alarmDirection! : "basic";
+    } else if (control && evidence.mainland === 3 && forward === "down") direction = "forward";
+    // Without probes nothing shows that a forward wall is gone.
+    const unverified = forward === "silent" && (state.alarmDirection === "forward" || state.alarmDirection === "both");
+    const reachable = control && evidence.mainland === 3;
+    const healthy = reachable && (forward === "off" || forward === "up" || (forward === "silent" && !unverified));
     if (direction) {
       state.health = "suspect";
       if (state.candidateDirection !== direction) { state.failureStreak = 0; state.suspectSince = null; }
@@ -79,7 +98,7 @@ export function evaluate(state: Monitor, samples: Record<string, Sample[]>, conf
         state.alarm = true;
         state.alarmDirection = direction;
         state.blockedSince ??= state.suspectSince;
-        events.push({ ...evidence, type: "blocked", direction, ...(previousDirection ? { previousDirection } : {}), at: max, since: state.blockedSince });
+        events.push({ ...evidence, type: "blocked", direction, ...(previousDirection ? { previousDirection } : {}), at: roundAt, since: state.blockedSince });
       }
     } else if (healthy) {
       state.health = "healthy";
@@ -88,20 +107,21 @@ export function evaluate(state: Monitor, samples: Record<string, Sample[]>, conf
       state.candidateDirection = null;
       state.recoveryStreak++;
       if (state.alarm && state.recoveryStreak >= config.recoveryThreshold) {
-        events.push({ ...evidence, type: "recovered", direction: state.alarmDirection!, at: max, since: state.blockedSince ?? max });
+        events.push({ ...evidence, type: "recovered", direction: state.alarmDirection!, at: roundAt, since: state.blockedSince ?? roundAt });
         state.alarm = false;
         state.alarmDirection = null;
         state.blockedSince = null;
       }
     } else {
-      state.health = evidence.mainland === 0 && evidence.overseas === 0 && evidence.reverse === 0 ? "outage" : "degraded";
+      const missing = (active.length > 0 && !present.length) || (reachable && unverified);
+      state.health = evidence.mainland === 0 && evidence.overseas === 0 && evidence.reverse === 0 ? "outage" : missing ? "unknown" : "degraded";
       resetStreaks(state);
     }
     state.failureStreak = Math.min(state.failureStreak, config.failureThreshold);
     state.recoveryStreak = Math.min(state.recoveryStreak, config.recoveryThreshold);
   }
-  if (keys.some(k => !state.latest[k] || now - state.latest[k].at > freshness) || (state.lastRoundAt !== null && now - state.lastRoundAt > freshness)) {
-    state.health = now - state.effectiveSince <= freshness && state.lastRoundAt === null ? "initializing" : "unknown";
+  if (SLOTS.some(k => !state.latest[k] || now - state.latest[k].at > freshness) || (state.lastRoundAt !== null && now - state.lastRoundAt > freshness)) {
+    state.health = settling && state.lastRoundAt === null ? "initializing" : "unknown";
     resetStreaks(state);
   }
   return events;

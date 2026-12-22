@@ -421,7 +421,7 @@ for (const observers of [["observer"], ["b", "observer"], ["a", "observer"]]) te
   assert.equal(f.service.state.config.enabled, true);
   assert.deepEqual(f.service.state.config.observers, observers.filter(id => id !== "observer"));
   assert.equal(f.service.state.monitors.a.alarm, true);
-  assert.equal(f.service.state.events[0].delivery, "superseded");
+  assert.equal(f.service.state.events[0].delivery, "sent", "the alarm persists, so its waiting notice must too");
   assert.deepEqual(Object.values(f.service.state.tasks), forwardIds);
   assert.ok(!f.tasks.some(t => t.id === oldReverse));
   assert.ok(f.service.visibility.has(oldReverse));
@@ -429,7 +429,7 @@ for (const observers of [["observer"], ["b", "observer"], ["a", "observer"]]) te
   f.setRound([1, 1, 1, 1, 1]); await f.service.tick();
   assert.equal(f.service.state.monitors.a.alarm, false);
   assert.equal(f.service.state.events.at(-1)?.type, "recovered");
-  assert.equal(f.calls.filter(c => c.method === "admin:sendNotification").length, 1);
+  assert.equal(f.calls.filter(c => c.method === "admin:sendNotification").length, 2);
   const restored = new Service(structuredClone(f.saved()), f.rpc, { save() {} }, f.now);
   await restored.tick();
   assert.equal(restored.state.config.strict, false);
@@ -660,13 +660,17 @@ test("aggregated metrics cannot trigger or clear an alarm", async () => {
   f.setRound([-1, -1, -1, 1, 1]); f.metrics()[0].downsampled = true;
   await f.service.tick(); assert.equal(f.service.state.events.length, 0); assert.ok(f.service.lastError);
 });
-test("notifications stop retrying after five attempts, no sensitive error escapes", async () => {
+test("notifications keep retrying with backoff for 24 hours, no sensitive error escapes", async () => {
   const f = fixture(); f.fail();
   await f.service.saveConfig({ ...f.service.state.config, clients: ["a"], enabled: true, failureThreshold: 1 }, 0);
   f.setRound([-1, -1, -1, 1, 1]); await f.service.tick();
-  for (let i = 0; i < 8; i++) { f.advance(1800000); await f.service.deliver(); }
-  assert.equal(f.calls.filter(c => c.method === "admin:sendNotification").length, 5);
+  const sends = () => f.calls.filter(c => c.method === "admin:sendNotification").length;
+  for (let i = 0; i < 6; i++) { f.advance(600000); await f.service.deliver(); }
+  assert.equal(f.service.state.events[0].delivery, "pending", "an outage of an hour must not lose the alarm");
+  for (let i = 0; i < 24 * 6; i++) { f.advance(600000); await f.service.deliver(); }
   assert.equal(f.service.state.events[0].delivery, "failed");
+  assert.match(f.service.state.events[0].lastError, /24 小时/);
+  assert.ok(sends() >= 10 && sends() <= 15, `${sends()} attempts`);
   assert.ok(!JSON.stringify(f.service.snapshot()).includes("SECRET_CHANNEL"));
 });
 
@@ -692,29 +696,30 @@ test("renamed user tasks are not reclaimed or deleted", async () => {
   assert.deepEqual(f.tasks.map(t => t.name), ["User-owned", "User took ownership"]);
 });
 
-test("persisted final in-flight notification is not retried after restart", async () => {
+test("an expired in-flight notification is not retried after restart; a recent one is", async () => {
   const f = fixture(); f.fail();
   await f.service.saveConfig({ ...f.service.state.config, clients: ["a"], enabled: true, failureThreshold: 1 }, 0);
   f.setRound([-1, -1, -1, 1, 1]); await f.service.tick();
-  const restored = f.saved();
-  restored.events[0].attempts = 5;
-  restored.events[0].delivery = "pending";
-  f.service.state = restored;
-  f.advance(1800000);
-  const before = f.calls.filter(c => c.method === "admin:sendNotification").length;
-  await f.service.deliver();
-  assert.equal(f.calls.filter(c => c.method === "admin:sendNotification").length, before);
-  assert.equal(f.saved().events[0].delivery, "failed");
+  const sends = () => f.calls.filter(c => c.method === "admin:sendNotification").length, before = sends();
+  // 0.1.9 gave up after five attempts; its undelivered notices resume after the upgrade.
+  f.service.state = f.saved();
+  f.service.state.events[0].attempts = 5;
+  f.advance(1800000); await f.service.deliver();
+  assert.equal(sends(), before + 1);
+  f.advance(86400000); await f.service.deliver();
+  assert.equal(sends(), before + 1);
+  assert.equal(f.service.state.events[0].delivery, "failed");
 });
 
-test("source signature changes reset confirmation and cancel stale pending notices", async () => {
+test("source changes reset confirmation but keep the notice of an alarm that still stands", async () => {
   const f = fixture(); f.fail();
   await f.service.saveConfig({ ...f.service.state.config, clients: ["a"], enabled: true, failureThreshold: 1 }, 0);
   f.setRound([-1, -1, -1, 1, 1]); await f.service.tick();
-  assert.equal(f.service.state.events[0].delivery, "pending");
   f.service.state.sources = {};
   await f.service.reconcile();
-  assert.equal(f.service.state.events[0].delivery, "superseded");
+  assert.equal(f.service.state.events[0].delivery, "pending");
   assert.equal(f.service.state.monitors.a.alarm, true);
   assert.equal(f.service.state.monitors.a.failureStreak, 0);
+  await f.service.saveConfig({ ...f.service.state.config, clients: ["b"] }, f.service.state.revision);
+  assert.equal(f.service.state.events[0].delivery, "superseded");
 });
